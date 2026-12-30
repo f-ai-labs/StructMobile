@@ -15,6 +15,7 @@ import {
   IoLinkOutline,
   IoOpenOutline,
   IoPersonCircleOutline,
+  IoPhonePortraitOutline,
   IoShieldCheckmarkOutline,
   IoStatsChartOutline,
 } from "react-icons/io5";
@@ -43,10 +44,12 @@ import {
 } from "../connectors";
 import { CONNECTOR_PRESETS } from "../connectorCatalog";
 import { openExternal } from "../tools/native";
+import type { DesktopConnection } from "../lib/desktopClient";
 import appIcon from "../assets/images/icon.png";
 
 type SectionId =
   | "account"
+  | "pairing"
   | "appearance"
   | "ai"
   | "agent"
@@ -72,6 +75,7 @@ interface SectionMeta {
 
 const SECTIONS: SectionMeta[] = [
   { id: "account", label: "Account", hint: "Profile, sync and signed-in devices", labelKey: "settings.account", hintKey: "settings.hintAccount", group: "Personal", icon: <IoPersonCircleOutline size={16} /> },
+  { id: "pairing", label: "Desktop pairing", hint: "Pair this phone with the Struct desktop", labelKey: "settings.pairing", hintKey: "settings.hintPairing", group: "Personal", icon: <IoPhonePortraitOutline size={16} /> },
   { id: "appearance", label: "Appearance", hint: "Theme, accent, type and motion", labelKey: "settings.appearance", hintKey: "settings.hintAppearance", group: "Workspace", icon: <IoColorPaletteOutline size={16} /> },
   { id: "chat", label: "Chat & Composer", hint: "Sending, approvals and the prompt bar", labelKey: "settings.chat", hintKey: "settings.hintChat", group: "Workspace", icon: <IoChatbubblesOutline size={16} /> },
   { id: "tools", label: "Device tools", hint: "What the agent can do on this phone", labelKey: "settings.deviceTools", hintKey: "settings.hintTools", group: "Workspace", icon: <IoFlashOutline size={16} /> },
@@ -396,6 +400,12 @@ export interface SettingsPanelProps {
   onAccountRefresh: () => void;
   onClearChats: () => void;
   onResetSettings: () => void;
+  /** Paired Struct desktop, when this phone is paired (null = not paired). */
+  desktopConn?: DesktopConnection | null;
+  /** Open the pairing flow (address + code from the desktop). */
+  onPairDesktop?: () => void;
+  /** Unpair from the desktop and return to on-device chats. */
+  onUnpairDesktop?: () => void;
 }
 
 export default function SettingsPanel({
@@ -411,6 +421,9 @@ export default function SettingsPanel({
   onAccountRefresh,
   onClearChats,
   onResetSettings,
+  desktopConn = null,
+  onPairDesktop,
+  onUnpairDesktop,
 }: SettingsPanelProps) {
   const [section, setSection] = useState<SectionId | null>(null);
   const [query, setQuery] = useState("");
@@ -808,6 +821,37 @@ export default function SettingsPanel({
                 authLoading={accountLoading}
                 onAccountRefresh={onAccountRefresh}
               />
+            )}
+
+            {section === "pairing" && (
+              <Group title="Struct desktop">
+                {desktopConn ? (
+                  <>
+                    <Row
+                      title="Paired"
+                      description={`${desktopConn.baseUrl} — chats and their project folders sync from this desktop, sends run its agent, and tool approvals come to this phone.`}
+                    >
+                      <QuietButton
+                        danger
+                        onClick={() => {
+                          if (window.confirm(`Unpair from ${desktopConn.baseUrl}?`)) {
+                            onUnpairDesktop?.();
+                          }
+                        }}
+                      >
+                        Unpair
+                      </QuietButton>
+                    </Row>
+                  </>
+                ) : (
+                  <Row
+                    title="Not paired"
+                    description="On the desktop open Settings → Phone pairing: it shows an address and a 6-digit code (valid 5 minutes). Enter both here — phones and computer must be on the same Wi-Fi."
+                  >
+                    <QuietButton onClick={() => onPairDesktop?.()}>Pair desktop</QuietButton>
+                  </Row>
+                )}
+              </Group>
             )}
 
             {section === "appearance" && (

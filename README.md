@@ -23,6 +23,31 @@ Repo: <https://github.com/f-ai-labs/StructMobile>
 - **Shared account**: same Supabase project as desktop for `user_settings`, `chats`, encrypted provider keys and the profile.
 - **Mobile UI from the desktop app**: the real Struct prompt bar/composer, thinking indicator, markdown renderer, account panel and chat history sidebar.
 
+## Pairing with the desktop app
+
+Like OpenCode's phone app: pair once, and the desktop's agent, chats and
+projects are driven from the phone — in the **same UI** as before (pairing is
+a layer in `src/App.tsx`, not a replacement screen).
+
+1. On the **desktop**, open Settings → **Phone pairing**: it shows the LAN
+   address, port `47631`, and a 6-digit code that expires after 5 minutes
+   (plus "New code" / "Revoke all phones").
+2. On the phone, open Settings → **Desktop pairing** → **Pair desktop**, and
+   enter that address + code. The code is one-time; the phone stores a token
+   and reconnects on launch. Unpair from the same settings section.
+3. While paired, the history drawer lists the desktop's chats — each tagged
+   with its project folder — sends run the desktop agent in that project
+   (its files/tools/approvals, live-updated over SSE), and tool approvals
+   pop up in the usual approval sheet. Unpaired, the app behaves exactly as
+   before (on-device agent + Supabase sync). Same Wi-Fi only; no relay yet.
+
+Desktop side: `electron/remoteServer.cjs` in the Struct repo
+(`POST /pair/claim`, `GET /api/sessions`, `POST /api/messages`,
+`POST /api/approvals`, `GET /api/events` SSE, Bearer-token auth; tokens are
+stored hashed in `<userData>/remote/remote-tokens.json`).
+Phone side: `src/lib/desktopClient.ts` + `src/components/PairScreen.tsx`,
+wired into `src/App.tsx`.
+
 ## Run it
 
 ```bash

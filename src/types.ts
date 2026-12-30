@@ -73,6 +73,8 @@ export interface ChatSession {
   createdAt?: number;
   /** Provider/model snapshot shown under the chat title. */
   settings?: { provider?: string; model?: string };
+  /** Desktop project folder this chat belongs to (paired/remote sessions). */
+  workspaceRoot?: string;
 }
 
 /** One attached file, already reduced to something a model can read. */

@@ -81,5 +81,10 @@ const providerProxyPlugin = (): Plugin => {
 export default defineConfig({
   plugins: [react(), tailwindcss(), providerProxyPlugin()],
   // Expose the dev server on the LAN so a phone can open it.
-  server: { host: true },
+  server: {
+    host: true,
+    // Native Rust/Gradle outputs do not affect the web bundle. Watching them
+    // exhausts Linux inotify limits after an Android build.
+    watch: { ignored: ['**/src-tauri/**'] },
+  },
 })

@@ -155,12 +155,10 @@ function speechCtor(): SpeechRecognitionCtor | undefined {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition;
 }
 
-/* Audio recording → 16 kHz mono WAV                                    */
+/* Audio recording                                                       */
 
 /** Hard cap so a forgotten mic can't upload an hour of audio. */
 const MAX_RECORD_MS = 2 * 60 * 1000;
-const WAV_SAMPLE_RATE = 16_000;
-
 /** First recording MIME type the platform supports. */
 function pickRecorderMime(): string | undefined {
   if (typeof MediaRecorder === "undefined") return undefined;
@@ -172,60 +170,6 @@ function pickRecorderMime(): string | undefined {
     "audio/mp4",
   ];
   return candidates.find((type) => MediaRecorder.isTypeSupported(type));
-}
-
-/** Encode mono float samples as a 16-bit PCM WAV blob. */
-function encodeWav(samples: Float32Array, sampleRate: number): Blob {
-  const bytesPerSample = 2;
-  const buffer = new ArrayBuffer(44 + samples.length * bytesPerSample);
-  const view = new DataView(buffer);
-  const write = (offset: number, value: string) => {
-    for (let i = 0; i < value.length; i += 1) {
-      view.setUint8(offset + i, value.charCodeAt(i));
-    }
-  };
-  write(0, "RIFF");
-  view.setUint32(4, 36 + samples.length * bytesPerSample, true);
-  write(8, "WAVE");
-  write(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // PCM
-  view.setUint16(22, 1, true); // mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * bytesPerSample, true);
-  view.setUint16(32, bytesPerSample, true);
-  view.setUint16(34, 16, true);
-  write(36, "data");
-  view.setUint32(40, samples.length * bytesPerSample, true);
-  let offset = 44;
-  for (let i = 0; i < samples.length; i += 1) {
-    const sample = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
-    offset += 2;
-  }
-  return new Blob([buffer], { type: "audio/wav" });
-}
-
-/** Decode whatever MediaRecorder produced and resample it to 16 kHz mono WAV. */
-async function blobToWav(blob: Blob): Promise<Blob> {
-  const AudioCtor =
-    window.AudioContext ??
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!AudioCtor) throw new Error("This build can't decode recorded audio.");
-  const context = new AudioCtor();
-  try {
-    const decoded = await context.decodeAudioData(await blob.arrayBuffer());
-    const frames = Math.max(1, Math.ceil(decoded.duration * WAV_SAMPLE_RATE));
-    const offline = new OfflineAudioContext(1, frames, WAV_SAMPLE_RATE);
-    const source = offline.createBufferSource();
-    source.buffer = decoded;
-    source.connect(offline.destination);
-    source.start(0);
-    const rendered = await offline.startRendering();
-    return encodeWav(rendered.getChannelData(0), WAV_SAMPLE_RATE);
-  } finally {
-    void context.close();
-  }
 }
 
 /* Icons                                                               */
@@ -807,9 +751,10 @@ export default function AIComposer({
     }
     setTranscribing(true);
     try {
-      // MediaRecorder gives us Opus (usually WebM); speech APIs want PCM WAV.
-      const wav = await blobToWav(new Blob(chunks, { type: mimeType }));
-      const text = (await onTranscribe?.(wav))?.trim();
+      // Keep MediaRecorder's compressed format; transcription endpoints accept
+      // WebM/MP4 and decoding/resampling the whole clip on-device is expensive.
+      const audio = new Blob(chunks, { type: mimeType });
+      const text = (await onTranscribe?.(audio))?.trim();
       if (text) {
         const base = speechBaseRef.current;
         setDraft(base ? `${base} ${text}` : text);

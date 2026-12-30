@@ -441,26 +441,57 @@ export async function streamChat(opts: {
 
 /** Transcribe a recorded clip with the provider's Whisper-compatible endpoint. */
 export async function transcribeAudio(blob: Blob, settings: ProviderSettings): Promise<string> {
+  const transcriptionModels: Record<string, string | undefined> = {
+    openai: "whisper-1",
+    groq: "whisper-large-v3-turbo",
+    freellmapi: "auto",
+    custom: "whisper-1",
+  };
+  const transcriptionModel = transcriptionModels[settings.providerId];
+  if (!transcriptionModel) {
+    throw new Error(
+      "Dictation isn't available for this provider. Switch to OpenAI, Groq, or a speech-capable custom endpoint.",
+    );
+  }
+  const mimeType = blob.type.split(";")[0]?.trim().toLowerCase() || "audio/webm";
+  const extension =
+    mimeType === "audio/mp4"
+      ? "m4a"
+      : mimeType === "audio/ogg"
+        ? "ogg"
+        : mimeType === "audio/wav" || mimeType === "audio/x-wav"
+          ? "wav"
+          : "webm";
   if (isTauri()) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
     return invoke<string>("transcribe_audio", {
       args: {
         baseUrl: settings.baseUrl,
         apiKey: settings.apiKey,
         keyOptional: settings.keyOptional,
-        wavBytes: Array.from(bytes),
+        model: transcriptionModel,
+        mimeType,
+        audioBase64: btoa(binary),
       },
     });
   }
-  const base = settings.baseUrl.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
+  const base = settings.baseUrl
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/(chat\/completions|responses)$/i, "");
   if (!base) throw new Error("Set an API base URL in Settings.");
   const headers: Record<string, string> = {};
   if (settings.apiKey.trim() && !settings.keyOptional) {
     headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
   }
   const form = new FormData();
-  form.append("file", blob, "speech.wav");
-  form.append("model", settings.providerId === "openai" ? "whisper-1" : "whisper-1");
+  form.append("file", blob, `speech.${extension}`);
+  form.append("model", transcriptionModel);
   const response = await providerFetch(`${base}/audio/transcriptions`, {
     method: "POST",
     headers,

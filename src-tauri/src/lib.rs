@@ -181,5 +181,7 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .unwrap_or_else(|error| {
+            log::error!("Tauri application failed: {error}");
+        });
 }

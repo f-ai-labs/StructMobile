@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, lazy, memo, Suspense, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, lazy, memo, Suspense, type ReactNode } from "react";
 import { runAgent, uid } from "./agent";
 import {
   hydrateFromRust,
@@ -70,6 +70,14 @@ import { fetchCloudSettings, deleteCloudChat, fetchCloudChats, fromDesktopProvid
 import { fetchRemoteKey } from "./lib/byok";
 import { mergeCloudSessionsAsync } from "./chatSync";
 import { BorderBeam } from 'border-beam';
+import PairScreen from "./components/PairScreen";
+import {
+  DesktopClient,
+  clearConnection,
+  loadConnection,
+  type DesktopConnection,
+  type RemoteSession,
+} from "./lib/desktopClient";
 const SUGGESTIONS = [
   {
     label: "What can you do?",
@@ -317,15 +325,37 @@ function renderMessageGroups(
         error: !entry.running && entry.ok === false ? entry.content : undefined,
         durationMs: entry.durationMs,
       }));
+      // Tool-result images from a paired desktop (media editor snapshots,
+      // generated media) render under the activity card.
+      const groupImages = group.flatMap((entry) =>
+        (entry.attachments ?? [])
+          .filter((a) => a.kind === "image" && a.data.startsWith("data:"))
+          .map((a) => a.data),
+      );
       nodes.push(
-        <Suspense key={`activity-${group[0].id}`} fallback={null}>
-          <AgenticActivity
-            items={items}
-            pending={null}
-            onApprove={() => undefined}
-            onDeny={() => undefined}
-          />
-        </Suspense>,
+        <div key={`activity-${group[0].id}`}>
+          <Suspense fallback={null}>
+            <AgenticActivity
+              items={items}
+              pending={null}
+              onApprove={() => undefined}
+              onDeny={() => undefined}
+            />
+          </Suspense>
+          {groupImages.length > 0 && (
+            <div className="mx-2 mb-1 flex flex-wrap gap-1.5">
+              {groupImages.map((src, j) => (
+                <img
+                  key={j}
+                  src={src}
+                  alt="Desktop media result"
+                  loading="lazy"
+                  className="max-h-44 w-auto rounded-lg border border-line object-contain"
+                />
+              ))}
+            </div>
+          )}
+        </div>,
       );
     } else {
       nodes.push(
@@ -341,6 +371,63 @@ function renderMessageGroups(
     }
   }
   return nodes;
+}
+
+/** Map a desktop (paired) session snapshot onto the local session shape. */
+function remoteToMobileSession(remote: RemoteSession): MobileSession {
+  const roles = new Set(["system", "user", "assistant", "tool"]);
+  const messages: ChatMessage[] = (remote.messages ?? []).map((m, i) => ({
+    id: `remote_${remote.id}_${i}`,
+    role: (roles.has(m.role) ? m.role : "assistant") as ChatMessage["role"],
+    content: m.content ?? "",
+    toolCalls: m.toolCalls?.map((c) => ({ id: c.id, name: c.name, args: {} })),
+    toolCallId: m.toolCallId,
+    toolName: m.toolName,
+    model: m.model,
+    provider: m.provider,
+    attachments: m.images?.length
+      ? m.images.map((data, j) => ({
+          name: `media-${i}-${j}`,
+          mime: "image/*",
+          size: 0,
+          kind: "image" as const,
+          data,
+        }))
+      : undefined,
+  }));
+  // Desktop tool activity (files/shell/git/computer/MCP…) arrives as its own
+  // feed, not as message rows. Splice each row in after the assistant message
+  // it belongs to so the existing activity renderer shows it. Skip rows the
+  // snapshot already carries as native tool messages.
+  const activities = [...(remote.activities ?? [])]
+    .filter((a) => a.tool)
+    .sort((a, b) => (a.messageIndex ?? 0) - (b.messageIndex ?? 0));
+  for (const a of activities) {
+    const anchor = Math.min(Math.max(a.messageIndex ?? 0, 0), messages.length);
+    const alreadyShown = messages
+      .slice(anchor, anchor + 4)
+      .some((m) => m.role === "tool" && m.toolName === a.tool);
+    if (alreadyShown) continue;
+    const failed = a.status === "error";
+    messages.splice(anchor, 0, {
+      id: `remote_act_${a.id}`,
+      role: "tool",
+      toolName: a.tool,
+      content: a.error ?? a.output ?? a.status,
+      ok: !failed,
+      denied: a.status === "denied",
+      running: a.status === "running" || a.status === "pending",
+      durationMs: a.durationMs,
+    });
+  }
+  return {
+    id: remote.id,
+    title: remote.title || "Untitled chat",
+    updatedAt: remote.updatedAt || Date.now(),
+    createdAt: remote.createdAt || undefined,
+    workspaceRoot: remote.workspaceRoot ?? undefined,
+    messages,
+  };
 }
 
 export default function App() {
@@ -449,6 +536,29 @@ export default function App() {
   /** Chat id → updatedAt already uploaded to the shared `chats` table. */
   const pushedChatsRef = useRef<Map<string, number>>(new Map());
   const chatsSyncedRef = useRef(false);
+
+  // Paired desktop (OpenCode-style): when set, sessions/projects come from the
+  // desktop and sends run its agent. The UI stays exactly the same.
+  const [desktopConn, setDesktopConn] = useState<DesktopConnection | null>(() => loadConnection());
+  const [pairOpen, setPairOpen] = useState(false);
+  const desktopClient = useMemo(
+    () => (desktopConn ? new DesktopClient(desktopConn) : null),
+    [desktopConn],
+  );
+  const desktopConnRef = useRef(desktopConn);
+  desktopConnRef.current = desktopConn;
+  /** Session ids that live on the desktop (vs local placeholders). */
+  const remoteSessionIdsRef = useRef<Set<string>>(new Set());
+  /** Latest active session id / busy flag for remote-sync callbacks. */
+  const activeIdRef = useRef<string>("");
+  const busyRef = useRef(false);
+  useEffect(() => { activeIdRef.current = activeSessionId; }, [activeSessionId]);
+  useEffect(() => { busyRef.current = busy; }, [busy]);
+  /** Remote approval/question currently shown from the desktop (null = none). */
+  const remoteApprovalIdRef = useRef<string | null>(null);
+  const remoteQuestionIdRef = useRef<string | null>(null);
+  /** Local placeholder session awaiting its desktop counterpart after a send. */
+  const pendingNewRef = useRef<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const approvalRef = useRef<((allow: boolean) => void) | null>(null);
@@ -572,7 +682,8 @@ export default function App() {
   useEffect(() => {
     chatsSyncedRef.current = false;
     pushedChatsRef.current = new Map();
-    if (!account) return;
+    // While paired, the desktop is the source of truth for chats/projects.
+    if (!account || desktopConn) return;
     let alive = true;
     void (async () => {
       const rows = await fetchCloudChats().catch(() => []);
@@ -590,10 +701,10 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [account]);
+  }, [account, desktopConn]);
 
   useEffect(() => {
-    if (!account || !chatsSyncedRef.current) return;
+    if (!account || desktopConn || !chatsSyncedRef.current) return;
     const changed = sessions.filter(
       (session) => (pushedChatsRef.current.get(session.id) ?? 0) < session.updatedAt,
     );
@@ -608,7 +719,7 @@ export default function App() {
         .catch(() => undefined);
     }, 1500);
     return () => window.clearTimeout(timer);
-  }, [sessions, account]);
+  }, [sessions, account, desktopConn]);
 
   // Token usage: pull the account's entries once per sign-in (id-deduped).
   useEffect(() => {
@@ -623,10 +734,12 @@ export default function App() {
   }, [account]);
 
   // Keep the chat list on disk (debounced: streaming updates it often).
+  // Paired sessions live on the desktop — don't overwrite the local store.
   useEffect(() => {
+    if (desktopConn) return;
     const timer = window.setTimeout(() => saveSessions(sessions), 500);
     return () => window.clearTimeout(timer);
-  }, [sessions]);
+  }, [sessions, desktopConn]);
 
   // Flush the debounce when the app is backgrounded/closed so tool activity is
   // never lost.
@@ -635,7 +748,9 @@ export default function App() {
     sessionsRef.current = sessions;
   }, [sessions]);
   useEffect(() => {
-    const flush = () => saveSessions(sessionsRef.current);
+    const flush = () => {
+      if (!desktopConnRef.current) saveSessions(sessionsRef.current);
+    };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flush();
     };
@@ -646,6 +761,166 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
+
+  // Paired desktop: load its sessions (with their project folders) into the
+  // same list the history drawer already renders, then stay live over SSE.
+  // Sync is targeted (only changed sessions are refetched) and a 5s poll of
+  // /api/pending + summaries is the safety net if the stream drops.
+  useEffect(() => {
+    if (!desktopClient) return;
+    const client = desktopClient;
+    let alive = true;
+
+    const showRemoteApproval = (id: string, tool: string) => {
+      remoteApprovalIdRef.current = id;
+      approvalRef.current = (allow) => {
+        void client.answerApproval(id, allow).catch(() => undefined);
+      };
+      setPendingApproval({ id, name: tool, args: {} });
+    };
+    const showRemoteQuestion = (id: string, question: string, options?: string[]) => {
+      remoteQuestionIdRef.current = id;
+      questionRef.current = (answer) => {
+        remoteQuestionIdRef.current = null;
+        void client
+          .answerQuestion(id, answer ? { selected: [answer] } : null)
+          .catch(() => undefined);
+      };
+      setPendingQuestion({ question, options: options?.length ? options : undefined });
+    };
+
+    /** Merge desktop summaries in; fetch full bodies only for new/changed ones. */
+    const syncSessions = async (onlyId?: string): Promise<void> => {
+      const summaries = await client.listSessions();
+      const pendingNew = pendingNewRef.current;
+      const merged = await Promise.all(
+        summaries.map(async (s) => {
+          remoteSessionIdsRef.current.add(s.id);
+          const existing = sessionsRef.current.find((x) => x.id === s.id);
+          const stale = !existing || existing.updatedAt < s.updatedAt || s.id === onlyId;
+          if (!stale) return { meta: s, full: existing };
+          try {
+            return { meta: s, full: remoteToMobileSession(await client.getSession(s.id)) };
+          } catch {
+            return { meta: s, full: existing ?? null };
+          }
+        }),
+      );
+      if (!alive) return;
+      setSessions((prev) => {
+        const prevById = new Map(prev.map((s) => [s.id, s]));
+        const next: MobileSession[] = [];
+        const seen = new Set<string>();
+        for (const { meta, full } of merged) {
+          seen.add(meta.id);
+          const current = full ?? prevById.get(meta.id);
+          if (current) {
+            next.push({ ...current, title: meta.title, updatedAt: Math.max(current.updatedAt, meta.updatedAt), workspaceRoot: meta.workspaceRoot ?? current.workspaceRoot });
+          }
+        }
+        // Keep non-remote locals; drop the optimistic placeholder once its
+        // desktop counterpart exists, and drop remote sessions the desktop
+        // no longer has.
+        for (const s of prev) {
+          if (pendingNew && s.id === pendingNew && seen.size > 0) continue;
+          if (remoteSessionIdsRef.current.has(s.id) && !seen.has(s.id)) continue;
+          if (!seen.has(s.id)) next.push(s);
+        }
+        return next;
+      });
+      if (pendingNew && merged.some((m) => m.meta.id !== pendingNew)) {
+        const created = merged.find((m) => m.meta.id !== pendingNew);
+        pendingNewRef.current = null;
+        if (created) setActiveSessionId(created.meta.id);
+      }
+    };
+
+    void (async () => {
+      try {
+        await syncSessions();
+        const first = sessionsRef.current.find((s) => remoteSessionIdsRef.current.has(s.id));
+        if (first && !activeIdRef.current) setActiveSessionId(first.id);
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+
+    const unsub = client.subscribeEvents((event) => {
+      if (event.type === "approval-request") {
+        showRemoteApproval(event.id, event.tool);
+      } else if (event.type === "question-request") {
+        showRemoteQuestion(event.id, event.question, event.options);
+      } else if (event.type === "turn-done") {
+        void syncSessions(event.sessionId ?? undefined).catch(() => undefined);
+        if (event.error) {
+          setError(event.error);
+          showToast(event.error);
+        }
+        abortRef.current = null;
+        setBusy(false);
+      } else if (event.type === "session-updated") {
+        void syncSessions(event.sessionId ?? undefined).catch(() => undefined);
+      } else if (event.type === "ready") {
+        // (Re)connected: resync in case events were missed while down.
+        void syncSessions().catch(() => undefined);
+      }
+    });
+
+    // Safety-net poll: pending approvals/questions (in case an SSE event was
+    // missed) + active-session freshness. Clears sheets the desktop resolved.
+    const poll = window.setInterval(() => {
+      void (async () => {
+        try {
+          const pending = await client.getPending();
+          if (pending.approval && remoteApprovalIdRef.current !== pending.approval.id) {
+            showRemoteApproval(pending.approval.id, pending.approval.tool);
+          } else if (!pending.approval && remoteApprovalIdRef.current) {
+            remoteApprovalIdRef.current = null;
+            approvalRef.current = null;
+            setPendingApproval(null);
+          }
+          if (pending.question && remoteQuestionIdRef.current !== pending.question.id) {
+            showRemoteQuestion(pending.question.id, pending.question.question, pending.question.options);
+          } else if (!pending.question && remoteQuestionIdRef.current) {
+            remoteQuestionIdRef.current = null;
+            questionRef.current = null;
+            setPendingQuestion(null);
+          }
+          const active = sessionsRef.current.find((s) => s.id === activeIdRef.current);
+          if (active && remoteSessionIdsRef.current.has(active.id)) {
+            const summaries = await client.listSessions();
+            const mine = summaries.find((s) => s.id === active.id);
+            if (mine && mine.updatedAt > active.updatedAt) {
+              await syncSessions(active.id);
+            }
+          }
+        } catch {
+          /* desktop unreachable this tick — next poll retries */
+        }
+      })();
+    }, 5000);
+
+    return () => {
+      alive = false;
+      unsub();
+      window.clearInterval(poll);
+    };
+  }, [desktopClient]);
+
+  const unpairDesktop = () => {
+    clearConnection();
+    setDesktopConn(null);
+    remoteSessionIdsRef.current.clear();
+    // Back to the on-device chats.
+    const local = loadSessions();
+    setSessions(
+      local.length > 0
+        ? local
+        : [{ id: uid("chat"), title: "New chat", messages: [], updatedAt: Date.now() }],
+    );
+    setActiveSessionId(local[0]?.id ?? "");
+    showToast("Unpaired from desktop.");
+  };
 
   // Remember which chat was open and repair the id after hydration/merge.
   useEffect(() => {
@@ -891,20 +1166,24 @@ export default function App() {
   const buildFallbacks = async (): Promise<ProviderSettings[]> => {
     const list: ProviderSettings[] = [];
     if (account) {
-      for (const preset of PROVIDERS) {
-        if (preset.id === settings.providerId || !preset.baseUrl || !preset.model) continue;
-        const key = await fetchRemoteKey(toDesktopProvider(preset.id)).catch(() => null);
-        if (key) {
-          list.push({
+      const presets = PROVIDERS.filter(
+        (preset) => preset.id !== settings.providerId && preset.baseUrl && preset.model,
+      );
+      const alternatives = await Promise.all(
+        presets.map(async (preset): Promise<ProviderSettings | null> => {
+          const key = await fetchRemoteKey(toDesktopProvider(preset.id)).catch(() => null);
+          if (!key) return null;
+          return {
             ...settings,
             providerId: preset.id,
             baseUrl: preset.baseUrl,
             model: preset.model,
             apiKey: key,
             keyOptional: preset.keyOptional,
-          });
-        }
-      }
+          };
+        }),
+      );
+      list.push(...alternatives.filter((preset): preset is ProviderSettings => preset !== null));
     }
     // A local model is the free last resort.
     try {
@@ -932,6 +1211,18 @@ export default function App() {
   const toolsForPrompt = (prompt: string): ToolSpec[] => {
     const text = prompt.toLowerCase();
     const names = new Set<string>();
+    // Tool schemas are part of every model request and can add thousands of
+    // prompt tokens on mobile. Send only tools that match an explicit action
+    // or lookup; ordinary questions should start as plain chat.
+    if (/\b(?:search|look up|browse|research|on the web|online|internet|latest|recent|news|sources?|citations?|weather|stock price|exchange rate)\b/.test(text)) {
+      names.add("web_search");
+    }
+    if (/\b(?:what time|current time|date today|today's date|what date|time zone|timezone)\b/.test(text)) {
+      names.add("get_time");
+    }
+    if (/\b(?:my phone|this phone|my device|device info|device details|battery|network status|screen size)\b/.test(text)) {
+      ["device_info", "device_status"].forEach((name) => names.add(name));
+    }
     if (/where\s+(?:am i|is)|current location|my location|coordinates|nearby|open maps|map of/.test(text)) {
       ["get_location", "open_maps", "device_status", "device_info"].forEach((name) => names.add(name));
     }
@@ -944,17 +1235,27 @@ export default function App() {
     if (/remind|reminder|timer/.test(text)) {
       ["set_reminder", "list_reminders", "cancel_reminder"].forEach((name) => names.add(name));
     }
-    if (/email|mail/.test(text)) ["compose_email"].forEach((name) => names.add(name));
-    if (/sms|text (?:me|someone)|phone call|call /.test(text)) {
+    if (/email|mail/.test(text)) ["compose_email", "gmail_search"].forEach((name) => names.add(name));
+    if (/sms|text (?:me|someone|them|him|her)|phone call|call /.test(text)) {
       ["send_sms", "call_phone"].forEach((name) => names.add(name));
     }
-    if (/calendar|schedule|meeting|event/.test(text)) ["create_calendar_event"].forEach((name) => names.add(name));
+    if (/calendar|schedule|meeting|event/.test(text)) {
+      ["create_calendar_event", "google_calendar_list"].forEach((name) => names.add(name));
+    }
     if (/document|markdown|write (?:a )?(?:html|md)/.test(text)) ["create_document"].forEach((name) => names.add(name));
     if (/convert|kilomet|mile|pound|fahrenheit|celsius/.test(text)) ["convert_units"].forEach((name) => names.add(name));
     if (/calculate|math|expression/.test(text)) ["calculate"].forEach((name) => names.add(name));
     if (/battery|network|timezone|device status/.test(text)) ["device_status"].forEach((name) => names.add(name));
     if (/uuid|unique id/.test(text)) ["generate_uuid"].forEach((name) => names.add(name));
-    if (names.size === 0) return TOOL_SPECS;
+    if (/remember|recall|forget|what do you know about me/.test(text)) {
+      ["remember_fact", "recall_facts", "forget_fact"].forEach((name) => names.add(name));
+    }
+    if (/slack/.test(text)) ["slack_search", "slack_send"].forEach((name) => names.add(name));
+    if (/notion/.test(text)) names.add("notion_search");
+    if (/linear|issue tracker|project issue/.test(text)) names.add("linear_issues");
+    if (/notify|notification/.test(text)) names.add("send_notification");
+    if (/parallel|sub.?agents|swarm/.test(text)) names.add("spawn_agents");
+    if (names.size === 0) return [];
     return TOOL_SPECS.filter((tool) => names.has(tool.name));
   };
 
@@ -991,6 +1292,57 @@ export default function App() {
     setBusy(true);
     const controller = new AbortController();
     abortRef.current = controller;
+    // Paired: the desktop agent runs this turn (its tools/files/project),
+    // the phone just sends text and renders the returned snapshot.
+    if (desktopClient) {
+      const client = desktopClient;
+      const placeholderId = activeSession?.id;
+      const remoteSessionId =
+        placeholderId && remoteSessionIdsRef.current.has(placeholderId)
+          ? placeholderId
+          : null;
+      // Text/PDF attachments ride along as prompt text (their extracted text
+      // is already on the message); binary files can't reach the desktop FS.
+      const attachmentText = attachments
+        .filter((a) => a.data && !a.data.startsWith("data:"))
+        .map((a) => `[Attachment: ${a.name}]\n${a.data.slice(0, 8000)}`)
+        .join("\n\n");
+      // Images go to the desktop as files (opened in its media editor);
+      // other binaries (video frames, misc files) stay on the phone.
+      const images = attachments
+        .filter((a) => a.kind === "image" && a.data.startsWith("data:image/"))
+        .map((a) => a.data)
+        .slice(0, 4);
+      const binarySkipped = attachments.some(
+        (a) => a.kind !== "image" && (!a.data || a.data.startsWith("data:")),
+      );
+      if (binarySkipped) {
+        showToast("Those files aren't sent in desktop mode — they stay on the phone.");
+      } else if (images.length > 0) {
+        showToast("Image sent to the desktop media editor.");
+      }
+      if (!remoteSessionId && placeholderId) pendingNewRef.current = placeholderId;
+      // Stop button interrupts the desktop run (the local controller is only
+      // a signal carrier here — nothing runs on the phone in paired mode).
+      controller.signal.addEventListener("abort", () => {
+        void client.interrupt().catch(() => undefined);
+      });
+      try {
+        // Ack-only: the turn streams back over SSE and clears busy on
+        // turn-done. No long-held request to stall, drop, or retry-duplicate.
+        await client.sendMessage(
+          attachmentText ? `${text}\n\n${attachmentText}` : text,
+          remoteSessionId,
+          images.length > 0 ? images : undefined,
+        );
+      } catch (e) {
+        pendingNewRef.current = null;
+        setError(e instanceof Error ? e.message : String(e));
+        setBusy(false);
+        abortRef.current = null;
+      }
+      return;
+    }
     try {
       await runAgent({
         // Include remembered facts without mutating the saved system prompt.
@@ -1511,7 +1863,15 @@ export default function App() {
               })();
             }}
             onAttach={() => pickFiles()}
-            onTranscribe={(audio) => transcribeAudio(audio, settings)}
+            onTranscribe={async (audio) => {
+              let currentSettings = settings;
+              if (!currentSettings.apiKey.trim() && account) {
+                const key = await fetchRemoteKey(toDesktopProvider(currentSettings.providerId))
+                  .catch(() => null);
+                if (key) currentSettings = { ...currentSettings, apiKey: key };
+              }
+              return transcribeAudio(audio, currentSettings);
+            }}
             onStop={stop}
             models={modelOptions}
             defaultModel={`${settings.providerId}:${settings.model}`}
@@ -1572,7 +1932,15 @@ export default function App() {
               ) : (
                 <LineSidebar
                   key={activeSessionId}
-                  items={filteredHistory.map((session) => session.title || "Untitled chat")}
+                  items={filteredHistory.map((session) => {
+                    const project = session.workspaceRoot
+                      ?.split(/[\\/]/)
+                      .filter(Boolean)
+                      .pop();
+                    return project
+                      ? `${session.title || "Untitled chat"} · ${project}`
+                      : session.title || "Untitled chat";
+                  })}
                   defaultActive={Math.max(
                     0,
                     filteredHistory.findIndex((session) => session.id === activeSessionId),
@@ -1605,6 +1973,8 @@ export default function App() {
                       {activeSession.messages.length} message
                       {activeSession.messages.length === 1 ? "" : "s"} ·{" "}
                       {new Date(activeSession.updatedAt).toLocaleString()}
+                      {activeSession.workspaceRoot ? ` · ${activeSession.workspaceRoot}` : ""}
+                      {remoteSessionIdsRef.current.has(activeSession.id) ? " · on desktop" : ""}
                     </p>
                   </div>
                   <button
@@ -1655,6 +2025,17 @@ export default function App() {
         </div>
       )}
 
+      {pairOpen && (
+        <div className="fixed inset-0 z-[70] overflow-y-auto bg-app">
+          <PairScreen
+            onPaired={(conn) => {
+              setDesktopConn(conn);
+              setPairOpen(false);
+            }}
+            onCancel={() => setPairOpen(false)}
+          />
+        </div>
+      )}
       <ApprovalSheet call={pendingApproval} onDecide={decideApproval} />
       <AskUserSheet
         key={pendingQuestion?.question ?? "none"}
@@ -1673,6 +2054,12 @@ export default function App() {
         accountProfile={accountProfile}
         accountLoading={accountLoading}
         onAccountRefresh={() => void refreshAccount()}
+        desktopConn={desktopConn}
+        onPairDesktop={() => {
+          setSettingsOpen(false);
+          setPairOpen(true);
+        }}
+        onUnpairDesktop={() => unpairDesktop()}
         onClearChats={() => {
           if (busy) {
             showToast("Stop the current run first.");
@@ -1727,3 +2114,4 @@ export default function App() {
     </div>
   );
 }
+

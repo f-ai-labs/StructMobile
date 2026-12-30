@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,7 +101,19 @@ pub struct TranscribeArgs {
     pub api_key: String,
     #[serde(default)]
     pub key_optional: bool,
-    pub wav_bytes: Vec<u8>,
+    #[serde(default = "default_transcription_model")]
+    pub model: String,
+    #[serde(default = "default_audio_mime")]
+    pub mime_type: String,
+    pub audio_base64: String,
+}
+
+fn default_transcription_model() -> String {
+    "whisper-1".into()
+}
+
+fn default_audio_mime() -> String {
+    "audio/wav".into()
 }
 
 #[tauri::command]
@@ -110,16 +123,28 @@ pub async fn transcribe_audio(args: TranscribeArgs) -> Result<String, String> {
         return Err("Set an API base URL in Settings.".into());
     }
     let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    let base = base.strip_suffix("/responses").unwrap_or(base);
     let url = format!("{}/audio/transcriptions", base.trim_end_matches('/'));
-    let file = reqwest::multipart::Part::bytes(args.wav_bytes)
-        .file_name("speech.wav")
-        .mime_str("audio/wav")
+    let (mime_type, extension) = match args.mime_type.split(';').next().unwrap_or("").trim() {
+        "audio/webm" => ("audio/webm", "webm"),
+        "audio/mp4" => ("audio/mp4", "m4a"),
+        "audio/ogg" => ("audio/ogg", "ogg"),
+        "audio/wav" | "audio/x-wav" => ("audio/wav", "wav"),
+        _ => return Err("This audio format isn't supported for transcription.".into()),
+    };
+    let audio_bytes = base64::engine::general_purpose::STANDARD
+        .decode(args.audio_base64)
+        .map_err(|_| "The recorded audio payload was invalid.".to_string())?;
+    let file = reqwest::multipart::Part::bytes(audio_bytes)
+        .file_name(format!("speech.{extension}"))
+        .mime_str(mime_type)
         .map_err(|error| error.to_string())?;
     let form = reqwest::multipart::Form::new()
         .part("file", file)
-        .text("model", "whisper-1");
+        .text("model", args.model);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(90))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let mut request = client.post(url).multipart(form);
